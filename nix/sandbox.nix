@@ -1,0 +1,177 @@
+{ pkgs }:
+let
+  syntheticHome = "/home/sandbox";
+  bwrap = "${pkgs.bubblewrap}/bin/bwrap";
+  bashBin = "${pkgs.bash}/bin";
+  coreutilsBin = "${pkgs.coreutils}/bin";
+  cacertFile = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+  glibcLib = "${pkgs.glibc}/lib";
+  gitBin = "${pkgs.git}/bin/git";
+in
+{
+  inherit syntheticHome;
+
+  mkSandbox =
+    { name, binary }:
+    pkgs.writeShellScriptBin name ''
+      set -eu
+
+      synthetic_home=${syntheticHome}
+
+      host_home=''${HOME-}
+      host_home_real=
+      if [ -n "$host_home" ] && [ -d "$host_home" ]; then
+        host_home_real=$(cd "$host_home" && pwd -P)
+      fi
+
+      # A path reaches the sandbox only when it is a plain absolute path made of
+      # [A-Za-z0-9_/.-] and is neither the root nor the home directory. The
+      # character restriction keeps the mounted path free of anything a shell,
+      # a glob or a path parser would treat specially, and refusing the home
+      # directory keeps a writable bind from exposing every dotfile a user owns.
+      safe_path() {
+        case "$1" in
+          ""|"/") return 1 ;;
+        esac
+        if [ -n "$host_home" ]; then
+          case "$1" in
+            "$host_home"|"''${host_home%/}") return 1 ;;
+          esac
+        fi
+        if [ -n "$host_home_real" ]; then
+          case "$1" in
+            "$host_home_real"|"''${host_home_real%/}") return 1 ;;
+          esac
+        fi
+        case "$1" in
+          *[!A-Za-z0-9_/.-]*) return 1 ;;
+        esac
+        return 0
+      }
+
+      # A refused path is an error, never a silent drop of the bind: dropping the
+      # project or cache bind would run dprint against an incomplete view of the
+      # repository or silently re-download every plugin.
+      refuse() {
+        echo "dprint sandbox: refusing to run: $2 '$1' is empty, the root, the home directory, or outside [A-Za-z0-9_/.-]" >&2
+        exit 1
+      }
+
+      # Project root: the git toplevel when the working directory is inside a
+      # work tree, otherwise the working directory itself.
+      pwd_real=$(pwd -P)
+      project=
+      toplevel=$(${gitBin} -C "$pwd_real" rev-parse --show-toplevel 2>/dev/null || true)
+      if [ -n "$toplevel" ] && [ -d "$toplevel" ]; then
+        project=$(cd "$toplevel" && pwd -P || true)
+      fi
+      if [ -z "$project" ]; then
+        project=$pwd_real
+      fi
+      safe_path "$project" || refuse "$project" "the project root"
+      safe_path "$pwd_real" || refuse "$pwd_real" "the working directory"
+
+      # dprint's cache directory (downloaded and compiled plugins live here). It
+      # is created on the host when absent so the first sandboxed run has
+      # somewhere to write.
+      if [ -n "''${DPRINT_CACHE_DIR-}" ]; then
+        cache_src=$DPRINT_CACHE_DIR
+      else
+        cache_base=''${XDG_CACHE_HOME-}
+        if [ -z "$cache_base" ] && [ -n "$host_home" ]; then
+          cache_base=$host_home/.cache
+        fi
+        if [ -z "$cache_base" ]; then
+          refuse "(unset)" "the dprint cache directory (set DPRINT_CACHE_DIR or HOME)"
+        fi
+        cache_src=$cache_base/dprint
+      fi
+      ${coreutilsBin}/mkdir -p "$cache_src" 2>/dev/null \
+        || refuse "$cache_src" "the dprint cache directory (cannot create)"
+      cache=$(cd "$cache_src" && pwd -P || true)
+      if [ -z "$cache" ]; then
+        refuse "$cache_src" "the dprint cache directory"
+      fi
+      safe_path "$cache" || refuse "$cache" "the dprint cache directory"
+
+      # PATH inside the sandbox contains only /nix/store entries taken from the
+      # caller's PATH (so an exec-plugin command provided by Nix still
+      # resolves), followed by a base of bash and coreutils. Nothing from /usr,
+      # /bin or a home directory leaks in.
+      store_paths=
+      set -f
+      _old_ifs=$IFS
+      IFS=:
+      for entry in ''${PATH-}; do
+        [ -n "$entry" ] || continue
+        [ -d "$entry" ] || continue
+        real=$(cd "$entry" 2>/dev/null && pwd -P) || continue
+        case "$real" in
+          /nix/store/*) store_paths=''${store_paths:+$store_paths:}$real ;;
+        esac
+      done
+      IFS=$_old_ifs
+      set +f
+      inner_path=''${store_paths:+$store_paths:}${bashBin}:${coreutilsBin}
+
+      # The resolver needs /etc/resolv.conf and friends; a distribution installs
+      # them there and NixOS symlinks them, so bind the resolved file read-only
+      # when it exists.
+      etc_args=()
+      for f in /etc/resolv.conf /etc/hosts /etc/nsswitch.conf; do
+        if [ -e "$f" ]; then
+          target=$(${coreutilsBin}/readlink -f "$f" 2>/dev/null || true)
+          if [ -z "$target" ] || [ ! -e "$target" ]; then
+            target=$f
+          fi
+          etc_args+=(--ro-bind "$target" "$f")
+        fi
+      done
+
+      # Network is on by default so a cold cache can resolve any URL or npm:
+      # plugin the user's own dprint.json names. DPRINT_OFFLINE=1 is the
+      # opposite policy: no network, and the cache goes read-only so a miss
+      # fails instead of quietly reaching out.
+      offline=0
+      if [ "''${DPRINT_OFFLINE-}" = 1 ]; then
+        offline=1
+      fi
+      net_args=()
+      cache_bind=--bind
+      if [ "$offline" = 1 ]; then
+        net_args=(--unshare-net)
+        cache_bind=--ro-bind
+      fi
+
+      env_args=(
+        --setenv HOME "$synthetic_home"
+        --setenv PATH "$inner_path"
+        --setenv DPRINT_CACHE_DIR "$cache"
+        --setenv SSL_CERT_FILE ${cacertFile}
+      )
+      for var in TERM LANG LC_ALL NO_COLOR FORCE_COLOR HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
+        value=$(${coreutilsBin}/printenv "$var" 2>/dev/null || true)
+        if [ -n "$value" ]; then
+          env_args+=(--setenv "$var" "$value")
+        fi
+      done
+
+      exec ${bwrap} \
+        --ro-bind /nix/store /nix/store \
+        --ro-bind ${glibcLib} /lib \
+        --ro-bind ${glibcLib} /lib64 \
+        --dev /dev \
+        --tmpfs /tmp \
+        --tmpfs "$synthetic_home" \
+        "''${etc_args[@]}" \
+        --bind "$project" "$project" \
+        "$cache_bind" "$cache" "$cache" \
+        --chdir "$pwd_real" \
+        --unshare-pid --unshare-ipc --unshare-uts \
+        "''${net_args[@]}" \
+        --new-session --die-with-parent \
+        --clearenv \
+        "''${env_args[@]}" \
+        -- ${binary} "$@"
+    '';
+}
