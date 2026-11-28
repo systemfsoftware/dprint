@@ -156,7 +156,7 @@ in
         fi
       done
 
-      exec ${bwrap} \
+      ${bwrap} \
         --ro-bind /nix/store /nix/store \
         --ro-bind ${glibcLib} /lib \
         --ro-bind ${glibcLib} /lib64 \
@@ -173,5 +173,12 @@ in
         --clearenv \
         "''${env_args[@]}" \
         -- ${binary} "$@"
+      rc=$?
+      # Ubuntu 23.10+ refuses user namespaces to any bwrap its AppArmor profiles do not name, and a Nix store bwrap is
+      # never named. Checked only after a failure, so a run that works pays nothing.
+      if [ "$rc" -ne 0 ] && [ "$(${coreutilsBin}/cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
+        echo "dprint sandbox: if the error above begins with 'bwrap:', AppArmor (kernel.apparmor_restrict_unprivileged_userns=1) blocked the sandbox. Grant 'userns' to /nix/store/*-bubblewrap-*/bin/bwrap with an AppArmor profile, or run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0" >&2
+      fi
+      exit "$rc"
     '';
 }
