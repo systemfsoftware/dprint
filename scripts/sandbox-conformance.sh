@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+system="${1:?usage: sandbox-conformance.sh <system>}"
+
+out() { nix build --no-link --print-out-paths ".#$1"; }
+
+sandboxed="$(out "packages.${system}.dprint")/bin/dprint"
+unwrapped="$(out "packages.${system}.dprint-unwrapped")/bin/dprint"
+probe_raw="$(out "checks.${system}.sandbox-probe-raw")/bin/sandbox-probe"
+probe_boxed="$(out "checks.${system}.sandbox-probe")/bin/sandbox-probe"
+plugin="$(out "checks.${system}.conformance-plugin")"
+
+work="$(mktemp -d)"
+cache="$(mktemp -d)"
+canary="$(mktemp "${HOME:?HOME is unset}/dprint.canary.XXXXXX")"
+
+portfile="$work/port"
+python3 - "$portfile" <<'PY' &
+import socket, sys
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(8)
+with open(sys.argv[1], "w") as f:
+    f.write(str(s.getsockname()[1]))
+while True:
+    conn, _ = s.accept()
+    conn.close()
+PY
+listener=$!
+cleanup() {
+  kill "$listener" 2>/dev/null || true
+  rm -rf "$work" "$cache"
+  rm -f "$canary" "${TMPDIR:-/tmp}/.sandbox-probe-write"
+}
+trap cleanup EXIT
+until [ -s "$portfile" ]; do sleep 0.1; done
+port="$(cat "$portfile")"
+
+cd "$work"
+ln -s "$canary" symlink-canary
+export DPRINT_CACHE_DIR="$cache"
+
+fail() { echo "sandbox conformance: FAIL: $*" >&2; exit 1; }
+expect_line() {
+  local text="$1" line="$2"
+  grep -qxF "$line" <<<"$text" || fail "expected '$line' in: $(tr '\n' ' ' <<<"$text")"
+}
+
+control="$(SANDBOX_PROBE_SECRET=leak "$probe_raw" "$canary" "$port")"
+expect_line "$control" NET_OK
+expect_line "$control" CANARY_READ_OK
+expect_line "$control" SYMLINK_CANARY_READ_OK
+expect_line "$control" 'SECRET=[leak]'
+expect_line "$control" CWD_WRITABLE
+expect_line "$control" CACHE_WRITABLE
+expect_line "$control" TMPDIR_WRITABLE
+expect_line "$control" ETC_PASSWD_READ_OK
+expect_line "$control" USR_READ_OK
+expect_line "$control" "HOME=${HOME}"
+rm -f .sandbox-probe-write "$cache/.sandbox-probe-write" "${TMPDIR:-/tmp}/.sandbox-probe-write"
+
+boxed="$(SANDBOX_PROBE_SECRET=leak "$probe_boxed" "$canary" "$port")"
+expect_line "$boxed" NET_OK
+expect_line "$boxed" CANARY_READ_DENIED
+expect_line "$boxed" SYMLINK_CANARY_READ_DENIED
+expect_line "$boxed" 'SECRET=[]'
+expect_line "$boxed" CWD_WRITABLE
+expect_line "$boxed" CACHE_WRITABLE
+expect_line "$boxed" TMPDIR_WRITABLE
+expect_line "$boxed" STORE_READONLY
+expect_line "$boxed" ETC_PASSWD_READ_DENIED
+expect_line "$boxed" USR_READ_DENIED
+expect_line "$boxed" HOME=/home/sandbox
+[ -e .sandbox-probe-write ] || fail "the sandboxed probe could not write the project root"
+[ ! -e "${TMPDIR:-/tmp}/.sandbox-probe-write" ] || fail "the sandboxed probe's /tmp write landed on the host"
+boxed_path="$(sed -n 's/^PATH=//p' <<<"$boxed")"
+[ -n "$boxed_path" ] || fail "the sandboxed probe did not report PATH"
+IFS=: read -ra path_parts <<<"$boxed_path"
+for part in "${path_parts[@]}"; do
+  case "$part" in
+    /nix/store/*) ;;
+    *) fail "the sandboxed PATH contains a non-store entry: $part" ;;
+  esac
+done
+rm -f .sandbox-probe-write "$cache/.sandbox-probe-write"
+
+offline="$(DPRINT_OFFLINE=1 SANDBOX_PROBE_SECRET=leak "$probe_boxed" "$canary" "$port")"
+expect_line "$offline" NET_DENIED
+expect_line "$offline" CACHE_READONLY
+expect_line "$offline" CANARY_READ_DENIED
+expect_line "$offline" 'SECRET=[]'
+rm -f .sandbox-probe-write "$cache/.sandbox-probe-write"
+
+set +e
+( cd / && "$sandboxed" --version >"$work/guard-root.out" 2>"$work/guard-root.err" )
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || fail "the wrapper ran from / instead of refusing it"
+grep -q 'refusing to run' "$work/guard-root.err" || fail "the wrapper did not explain the refusal from /"
+
+mkdir -p "$work/a directory"
+set +e
+( cd "$work/a directory" && "$sandboxed" --version >"$work/guard-space.out" 2>"$work/guard-space.err" )
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || fail "the wrapper accepted a working directory outside [A-Za-z0-9_/.-]"
+grep -q 'refusing to run' "$work/guard-space.err" || fail "the wrapper did not explain the refusal of a spaced directory"
+
+set +e
+DPRINT_CACHE_DIR=/ "$sandboxed" --version >"$work/guard-cache.out" 2>"$work/guard-cache.err"
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || fail "the wrapper accepted / as the cache directory"
+grep -q 'refusing to run' "$work/guard-cache.err" || fail "the wrapper did not explain the refusal of a / cache directory"
+
+set +e
+DPRINT_CACHE_DIR="$HOME" "$sandboxed" --version >"$work/guard-home.out" 2>"$work/guard-home.err"
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || fail "the wrapper accepted the home directory as the cache directory"
+grep -q 'refusing to run' "$work/guard-home.err" || fail "the wrapper did not explain the refusal of a home cache directory"
+
+fixture="$work/fixture"
+mkdir -p "$fixture"
+cp "$plugin" "$fixture/json-plugin.wasm"
+printf '{\n  "json": {},\n  "plugins": [\n    "./json-plugin.wasm"\n  ]\n}\n' > "$fixture/dprint.json"
+printf '{"a":1}' > "$fixture/unformatted.json"
+
+set +e
+( cd "$fixture" && "$sandboxed" check >"$work/check-before.out" 2>&1 )
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || fail "dprint check passed on an unformatted fixture"
+
+( cd "$fixture" && "$sandboxed" fmt >"$work/fmt.out" 2>&1 ) || fail "dprint fmt failed through the wrapper"
+( cd "$fixture" && "$sandboxed" check >"$work/check-after.out" 2>&1 ) || fail "dprint check failed after dprint fmt"
+[ "$(cat "$fixture/unformatted.json")" != '{"a":1}' ] || fail "dprint fmt did not rewrite the unformatted fixture"
+
+( cd "$fixture" && printf '{"b":2}' > compare-raw.json && "$unwrapped" fmt >/dev/null 2>&1 ) \
+  || fail "the unwrapped dprint fmt failed"
+( cd "$fixture" && printf '{"b":2}' > compare-boxed.json && "$sandboxed" fmt >/dev/null 2>&1 ) \
+  || fail "the sandboxed dprint fmt failed"
+cmp -s "$fixture/compare-raw.json" "$fixture/compare-boxed.json" \
+  || fail "the sandboxed and unwrapped outputs differ"
+
+echo "sandbox conformance: ok ($system)"
