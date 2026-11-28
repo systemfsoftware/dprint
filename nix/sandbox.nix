@@ -6,6 +6,7 @@ let
   coreutilsBin = "${pkgs.coreutils}/bin";
   cacertFile = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
   glibcLib = "${pkgs.glibc}/lib";
+  gitBin = "${pkgs.git}/bin/git";
 in
 {
   inherit syntheticHome;
@@ -60,11 +61,9 @@ in
       # work tree, otherwise the working directory itself.
       pwd_real=$(pwd -P)
       project=
-      if command -v git >/dev/null 2>&1; then
-        toplevel=$(git -C "$pwd_real" rev-parse --show-toplevel 2>/dev/null || true)
-        if [ -n "$toplevel" ] && [ -d "$toplevel" ]; then
-          project=$(cd "$toplevel" && pwd -P || true)
-        fi
+      toplevel=$(${gitBin} -C "$pwd_real" rev-parse --show-toplevel 2>/dev/null || true)
+      if [ -n "$toplevel" ] && [ -d "$toplevel" ]; then
+        project=$(cd "$toplevel" && pwd -P || true)
       fi
       if [ -z "$project" ]; then
         project=$pwd_real
