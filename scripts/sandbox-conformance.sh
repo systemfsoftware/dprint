@@ -70,6 +70,7 @@ for value in "" 0 true yes; do
   expect_line "$still" CANARY_READ_DENIED
   expect_line "$still" 'SECRET=[]'
 done
+rm -f .sandbox-probe-write "$cache/.sandbox-probe-write" "${TMPDIR:-/tmp}/.sandbox-probe-write"
 
 boxed="$(SANDBOX_PROBE_SECRET=leak "$probe_boxed" "$canary" "$port")"
 expect_line "$boxed" NET_OK
