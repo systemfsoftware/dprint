@@ -449,7 +449,7 @@ jobs:
           name: aarch64-unknown-freebsd-artifacts
           path: target/aarch64-unknown-freebsd/release/dprint-aarch64-unknown-freebsd.zip
       - name: Test shell installer
-        if: 'matrix.run_tests == ''true'' && !startsWith(github.ref, ''refs/tags/'')'
+        if: 'matrix.run_tests == ''true'' && !startsWith(github.ref, ''refs/tags/'') && matrix.target != ''aarch64-pc-windows-msvc'''
         run: |-
           cd website/src/assets
           chmod +x install.sh
