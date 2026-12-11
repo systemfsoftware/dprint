@@ -505,6 +505,9 @@ const uploadArtifacts = step(...profiles.map((profile) => {
 const installerTests = step.if(runDebugTests)(
   {
     name: "Test shell installer",
+    // The windows-11-arm image's Git Bash has no unzip, which install.sh requires; the PowerShell installer is the
+    // Windows path.
+    if: matrix.target.equals("aarch64-pc-windows-msvc").not(),
     run: [
       "cd website/src/assets",
       "chmod +x install.sh",
