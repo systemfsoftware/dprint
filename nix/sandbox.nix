@@ -16,6 +16,12 @@ in
     pkgs.writeShellScriptBin name ''
       set -eu
 
+      # A caller already inside an outer sandbox that forbids nested user namespaces opts out with exactly
+      # DPRINT_NO_SANDBOX=1; any other value, empty included, keeps the sandbox.
+      if [ "''${DPRINT_NO_SANDBOX-}" = 1 ]; then
+        exec ${binary} "$@"
+      fi
+
       synthetic_home=${syntheticHome}
 
       host_home=''${HOME-}
@@ -156,6 +162,7 @@ in
         fi
       done
 
+      rc=0
       ${bwrap} \
         --ro-bind /nix/store /nix/store \
         --ro-bind ${glibcLib} /lib \
@@ -172,12 +179,16 @@ in
         --new-session --die-with-parent \
         --clearenv \
         "''${env_args[@]}" \
-        -- ${binary} "$@"
-      rc=$?
+        -- ${binary} "$@" || rc=$?
       # Ubuntu 23.10+ refuses user namespaces to any bwrap its AppArmor profiles do not name, and a Nix store bwrap is
       # never named. Checked only after a failure, so a run that works pays nothing.
       if [ "$rc" -ne 0 ] && [ "$(${coreutilsBin}/cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
         echo "dprint sandbox: if the error above begins with 'bwrap:', AppArmor (kernel.apparmor_restrict_unprivileged_userns=1) blocked the sandbox. Grant 'userns' to /nix/store/*-bubblewrap-*/bin/bwrap with an AppArmor profile, or run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0" >&2
+      fi
+      # A sandbox that cannot start fails before dprint runs; a one-line probe, run only after a failure, tells that
+      # apart from a formatting failure, and an outer sandbox that forbids nested user namespaces is the usual cause.
+      if [ "$rc" -ne 0 ] && ! ${bwrap} --ro-bind /nix/store /nix/store --dev /dev -- ${coreutilsBin}/true 2>/dev/null; then
+        echo "dprint sandbox: bubblewrap cannot start here. If this already runs inside another sandbox that forbids nested user namespaces, set DPRINT_NO_SANDBOX=1 to run dprint without its own sandbox." >&2
       fi
       exit "$rc"
     '';

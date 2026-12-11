@@ -61,6 +61,16 @@ expect_line "$control" USR_READ_OK
 expect_line "$control" "HOME=${HOME}"
 rm -f .sandbox-probe-write "$cache/.sandbox-probe-write" "${TMPDIR:-/tmp}/.sandbox-probe-write"
 
+# DPRINT_NO_SANDBOX opts out only at exactly 1: the probe then sees what the unwrapped one sees.
+optout="$(DPRINT_NO_SANDBOX=1 SANDBOX_PROBE_SECRET=leak "$probe_boxed" "$canary" "$port")"
+expect_line "$optout" CANARY_READ_OK
+expect_line "$optout" 'SECRET=[leak]'
+for value in "" 0 true yes; do
+  still="$(DPRINT_NO_SANDBOX="$value" SANDBOX_PROBE_SECRET=leak "$probe_boxed" "$canary" "$port")"
+  expect_line "$still" CANARY_READ_DENIED
+  expect_line "$still" 'SECRET=[]'
+done
+
 boxed="$(SANDBOX_PROBE_SECRET=leak "$probe_boxed" "$canary" "$port")"
 expect_line "$boxed" NET_OK
 expect_line "$boxed" CANARY_READ_DENIED
