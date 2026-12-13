@@ -19,16 +19,6 @@ in
     pkgs.writeShellScriptBin name ''
       set -eu
 
-      # tool-sandbox's two-key stand-down: only SANDBOX_DELEGATED=1 together with an outer sandbox that really forbids
-      # nested user namespaces runs the binary without bubblewrap, and then that outer sandbox confines it. The signal
-      # where nesting works is refused (126, the gate prints why); no signal sandboxes as usual.
-      gate_rc=0
-      ${gate} || gate_rc=$?
-      case "$gate_rc" in
-        0) exec ${binary} "$@" ;;
-        1) ;;
-        *) exit "$gate_rc" ;;
-      esac
 
       synthetic_home=${syntheticHome}
 
@@ -169,6 +159,41 @@ in
           env_args+=(--setenv "$var" "$value")
         fi
       done
+      gate_rc=0
+      ${gate} || gate_rc=$?
+      case "$gate_rc" in
+        0)
+          if [ "$offline" = 1 ]; then
+            echo "dprint sandbox: refusing to run: DPRINT_OFFLINE=1 cannot isolate the network without user namespaces" >&2
+            exit 126
+          fi
+          if [ "''${SANDBOX_WRAPPER_DEBUG-}" = 1 ]; then
+            echo "dprint sandbox: standing down to the outer sandbox with a scrubbed environment" >&2
+          fi
+          standdown_home="$cache/.sandbox-home"
+          ${coreutilsBin}/mkdir -p "$standdown_home"
+          scrub_args=(
+            "HOME=$standdown_home"
+            "PATH=$inner_path"
+            "DPRINT_CACHE_DIR=$cache"
+            "SSL_CERT_FILE=${cacertFile}"
+          )
+          if [ -n "''${TMPDIR-}" ] && safe_path "$TMPDIR"; then
+            scrub_args+=("TMPDIR=$TMPDIR")
+          fi
+          for var in TERM LANG LC_ALL NO_COLOR FORCE_COLOR HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
+            value=$(${coreutilsBin}/printenv "$var" 2>/dev/null || true)
+            if [ -n "$value" ]; then
+              scrub_args+=("$var=$value")
+            fi
+          done
+          cd -- "$pwd_real"
+          exec ${coreutilsBin}/env -i "''${scrub_args[@]}" ${binary} "$@"
+          ;;
+        1) ;;
+        *) exit "$gate_rc" ;;
+      esac
+
 
       rc=0
       ${bwrap} \

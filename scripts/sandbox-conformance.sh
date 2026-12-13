@@ -67,7 +67,17 @@ rm -f .sandbox-probe-write "$cache/.sandbox-probe-write" "${TMPDIR:-/tmp}/.sandb
 # and the probe never runs.
 standdown="$(SANDBOX_DELEGATED=1 SANDBOX_PROBE_SECRET=leak "$deny_ns" "$probe_boxed" "$canary" "$port")"
 expect_line "$standdown" CANARY_READ_OK
-expect_line "$standdown" 'SECRET=[leak]'
+expect_line "$standdown" 'SECRET=[]'
+expect_line "$standdown" "HOME=$cache/.sandbox-home"
+standdown_path="$(sed -n 's/^PATH=//p' <<<"$standdown")"
+[ -n "$standdown_path" ] || fail "the stood-down probe did not report PATH"
+IFS=: read -ra standdown_parts <<<"$standdown_path"
+for part in "${standdown_parts[@]}"; do
+  case "$part" in
+    /nix/store/*) ;;
+    *) fail "the stood-down PATH contains a non-store entry: $part" ;;
+  esac
+done
 for value in "" 0 true yes; do
   if SANDBOX_DELEGATED="$value" "$deny_ns" "$probe_boxed" "$canary" "$port" >/dev/null 2>&1; then
     fail "SANDBOX_DELEGATED='$value' under a filter that denies nesting ran the probe instead of failing closed"
@@ -78,6 +88,20 @@ refused="$(SANDBOX_DELEGATED=1 "$probe_boxed" "$canary" "$port" 2>&1)" || rc=$?
 [ "$rc" -eq 126 ] || fail "SANDBOX_DELEGATED=1 where nesting works exited $rc, not 126"
 grep -q 'refusing to stand down sandbox' <<<"$refused" || fail "the refusal did not say why: $refused"
 ! grep -q CANARY_READ <<<"$refused" || fail "the probe ran although the signal was refused"
+rc=0
+offline_refused="$(SANDBOX_DELEGATED=1 DPRINT_OFFLINE=1 "$deny_ns" "$probe_boxed" "$canary" "$port" 2>&1)" || rc=$?
+[ "$rc" -eq 126 ] || fail "DPRINT_OFFLINE=1 stand-down exited $rc, not 126"
+grep -q 'DPRINT_OFFLINE=1 cannot isolate the network' <<<"$offline_refused" || fail "the offline stand-down refusal did not say why: $offline_refused"
+
+SANDBOX_DELEGATED=1 SANDBOX_WRAPPER_DEBUG=1 "$deny_ns" "$probe_boxed" "$canary" "$port" >/dev/null 2>"$work/standdown-debug.err" || fail "the debug stand-down run failed"
+[ "$(grep -c 'standing down' "$work/standdown-debug.err")" = 1 ] || fail "the debug stand-down did not print exactly one line: $(cat "$work/standdown-debug.err")"
+
+set +e
+( cd / && SANDBOX_DELEGATED=1 "$deny_ns" "$probe_boxed" "$canary" "$port" >"$work/standdown-root.out" 2>"$work/standdown-root.err" )
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || fail "a stand-down ran from / instead of refusing it"
+grep -q 'refusing to run' "$work/standdown-root.err" || fail "the stand-down from / did not explain the refusal"
 rm -f .sandbox-probe-write "$cache/.sandbox-probe-write" "${TMPDIR:-/tmp}/.sandbox-probe-write"
 
 boxed="$(SANDBOX_PROBE_SECRET=leak "$probe_boxed" "$canary" "$port")"
