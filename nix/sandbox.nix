@@ -19,7 +19,6 @@ in
     pkgs.writeShellScriptBin name ''
       set -eu
 
-
       synthetic_home=${syntheticHome}
 
       host_home=''${HOME-}
@@ -118,20 +117,6 @@ in
       set +f
       inner_path=''${store_paths:+$store_paths:}${bashBin}:${coreutilsBin}
 
-      # The resolver needs /etc/resolv.conf and friends; a distribution installs
-      # them there and NixOS symlinks them, so bind the resolved file read-only
-      # when it exists.
-      etc_args=()
-      for f in /etc/resolv.conf /etc/hosts /etc/nsswitch.conf; do
-        if [ -e "$f" ]; then
-          target=$(${coreutilsBin}/readlink -f "$f" 2>/dev/null || true)
-          if [ -z "$target" ] || [ ! -e "$target" ]; then
-            target=$f
-          fi
-          etc_args+=(--ro-bind "$target" "$f")
-        fi
-      done
-
       # Network is on by default so a cold cache can resolve any URL or npm:
       # plugin the user's own dprint.json names. DPRINT_OFFLINE=1 is the
       # opposite policy: no network, and the cache goes read-only so a miss
@@ -147,18 +132,8 @@ in
         cache_bind=--ro-bind
       fi
 
-      env_args=(
-        --setenv HOME "$synthetic_home"
-        --setenv PATH "$inner_path"
-        --setenv DPRINT_CACHE_DIR "$cache"
-        --setenv SSL_CERT_FILE ${cacertFile}
-      )
-      for var in TERM LANG LC_ALL NO_COLOR FORCE_COLOR HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
-        value=$(${coreutilsBin}/printenv "$var" 2>/dev/null || true)
-        if [ -n "$value" ]; then
-          env_args+=(--setenv "$var" "$value")
-        fi
-      done
+      forward_vars=(TERM LANG LC_ALL NO_COLOR FORCE_COLOR HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy)
+
       gate_rc=0
       ${gate} || gate_rc=$?
       case "$gate_rc" in
@@ -171,29 +146,59 @@ in
             echo "dprint sandbox: standing down to the outer sandbox with a scrubbed environment" >&2
           fi
           standdown_home="$cache/.sandbox-home"
-          ${coreutilsBin}/mkdir -p "$standdown_home"
+          ${coreutilsBin}/mkdir -p "$standdown_home" || {
+            echo "dprint sandbox: refusing to run: '$standdown_home' cannot be created inside the cache directory" >&2
+            exit 1
+          }
+          standdown_home_real=$(cd "$standdown_home" && pwd -P) || {
+            echo "dprint sandbox: refusing to run: '$standdown_home' cannot be resolved inside the cache directory" >&2
+            exit 1
+          }
+          if [ "$standdown_home_real" != "$cache/.sandbox-home" ] || [ -L "$standdown_home" ] || [ ! -d "$standdown_home" ]; then
+            echo "dprint sandbox: refusing to run: '$standdown_home' is not a plain directory inside the cache directory" >&2
+            exit 1
+          fi
           scrub_args=(
-            "HOME=$standdown_home"
+            "HOME=$standdown_home_real"
             "PATH=$inner_path"
             "DPRINT_CACHE_DIR=$cache"
             "SSL_CERT_FILE=${cacertFile}"
           )
-          if [ -n "''${TMPDIR-}" ] && safe_path "$TMPDIR"; then
-            scrub_args+=("TMPDIR=$TMPDIR")
-          fi
-          for var in TERM LANG LC_ALL NO_COLOR FORCE_COLOR HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
+          for var in "''${forward_vars[@]}"; do
             value=$(${coreutilsBin}/printenv "$var" 2>/dev/null || true)
             if [ -n "$value" ]; then
               scrub_args+=("$var=$value")
             fi
           done
-          cd -- "$pwd_real"
           exec ${coreutilsBin}/env -i "''${scrub_args[@]}" ${binary} "$@"
           ;;
         1) ;;
         *) exit "$gate_rc" ;;
       esac
 
+      etc_args=()
+      for f in /etc/resolv.conf /etc/hosts /etc/nsswitch.conf; do
+        if [ -e "$f" ]; then
+          target=$(${coreutilsBin}/readlink -f "$f" 2>/dev/null || true)
+          if [ -z "$target" ] || [ ! -e "$target" ]; then
+            target=$f
+          fi
+          etc_args+=(--ro-bind "$target" "$f")
+        fi
+      done
+
+      env_args=(
+        --setenv HOME "$synthetic_home"
+        --setenv PATH "$inner_path"
+        --setenv DPRINT_CACHE_DIR "$cache"
+        --setenv SSL_CERT_FILE ${cacertFile}
+      )
+      for var in "''${forward_vars[@]}"; do
+        value=$(${coreutilsBin}/printenv "$var" 2>/dev/null || true)
+        if [ -n "$value" ]; then
+          env_args+=(--setenv "$var" "$value")
+        fi
+      done
 
       rc=0
       ${bwrap} \
