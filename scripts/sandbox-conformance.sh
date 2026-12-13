@@ -125,6 +125,24 @@ rc=$?
 set -e
 [ "$rc" -eq 1 ] || fail "a stand-down with cache=/ exited $rc, not 1"
 grep -q 'refusing to run' "$work/standdown-cache.err" || fail "the stand-down with cache=/ did not explain the refusal"
+link_cache="$(mktemp -d)"
+target_cache="$(mktemp -d)"
+ln -s "$target_cache" "$link_cache/.sandbox-home"
+set +e
+SANDBOX_DELEGATED=1 DPRINT_CACHE_DIR="$link_cache" "$deny_ns" "$probe_boxed" "$canary" "$port" >"$work/standdown-link.out" 2>"$work/standdown-link.err"
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "a stand-down with a planted .sandbox-home symlink exited $rc, not 1"
+grep -q 'is not a plain directory inside the cache directory' "$work/standdown-link.err" || fail "the planted-symlink refusal did not say why: $(cat "$work/standdown-link.err")"
+file_cache="$(mktemp -d)"
+printf x > "$file_cache/.sandbox-home"
+set +e
+SANDBOX_DELEGATED=1 DPRINT_CACHE_DIR="$file_cache" "$deny_ns" "$probe_boxed" "$canary" "$port" >"$work/standdown-file.out" 2>"$work/standdown-file.err"
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "a stand-down with a planted .sandbox-home file exited $rc, not 1"
+grep -q 'cannot be created inside the cache directory' "$work/standdown-file.err" || fail "the planted-file refusal did not say why: $(cat "$work/standdown-file.err")"
+rm -rf "$link_cache" "$file_cache" "$target_cache"
 rm -f .sandbox-probe-write "$cache/.sandbox-probe-write" "${TMPDIR:-/tmp}/.sandbox-probe-write"
 
 boxed="$(SANDBOX_PROBE_SECRET=leak "$probe_boxed" "$canary" "$port")"
