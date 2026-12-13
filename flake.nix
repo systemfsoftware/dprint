@@ -91,16 +91,20 @@
             mainProgram = "dprint";
           };
         };
+
+      sandboxFor =
+        pkgs:
+        import ./nix/sandbox.nix {
+          inherit pkgs;
+          delegationGate = tool-sandbox.lib.delegationGate pkgs;
+        };
     in
     {
       packages = forEachSystem (
         pkgs:
         let
           unwrapped = mkDprint pkgs;
-          sandbox = import ./nix/sandbox.nix {
-            inherit pkgs;
-            delegationGate = tool-sandbox.lib.delegationGate pkgs;
-          };
+          sandbox = sandboxFor pkgs;
           sandboxed =
             if pkgs.stdenv.hostPlatform.isLinux then
               sandbox.mkSandbox {
@@ -121,10 +125,7 @@
         system:
         let
           pkgs = packagesFor system;
-          sandbox = import ./nix/sandbox.nix {
-            inherit pkgs;
-            delegationGate = tool-sandbox.lib.delegationGate pkgs;
-          };
+          sandbox = sandboxFor pkgs;
           raw = pkgs.writeShellScriptBin "sandbox-probe" (builtins.readFile ./nix/sandbox-probe.sh);
         in
         {
