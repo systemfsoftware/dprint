@@ -1,4 +1,4 @@
-{ pkgs }:
+{ pkgs, delegationGate }:
 let
   syntheticHome = "/home/sandbox";
   bwrap = "${pkgs.bubblewrap}/bin/bwrap";
@@ -13,14 +13,22 @@ in
 
   mkSandbox =
     { name, binary }:
+    let
+      gate = "${delegationGate { inherit name; }}/bin/${name}-delegation-gate";
+    in
     pkgs.writeShellScriptBin name ''
       set -eu
 
-      # A caller already inside an outer sandbox that forbids nested user namespaces opts out with exactly
-      # DPRINT_NO_SANDBOX=1; any other value, empty included, keeps the sandbox.
-      if [ "''${DPRINT_NO_SANDBOX-}" = 1 ]; then
-        exec ${binary} "$@"
-      fi
+      # tool-sandbox's two-key stand-down: only SANDBOX_DELEGATED=1 together with an outer sandbox that really forbids
+      # nested user namespaces runs the binary without bubblewrap, and then that outer sandbox confines it. The signal
+      # where nesting works is refused (126, the gate prints why); no signal sandboxes as usual.
+      gate_rc=0
+      ${gate} || gate_rc=$?
+      case "$gate_rc" in
+        0) exec ${binary} "$@" ;;
+        1) ;;
+        *) exit "$gate_rc" ;;
+      esac
 
       synthetic_home=${syntheticHome}
 
@@ -188,7 +196,7 @@ in
       # A sandbox that cannot start fails before dprint runs; a one-line probe, run only after a failure, tells that
       # apart from a formatting failure, and an outer sandbox that forbids nested user namespaces is the usual cause.
       if [ "$rc" -ne 0 ] && ! ${bwrap} --ro-bind /nix/store /nix/store --dev /dev -- ${coreutilsBin}/true 2>/dev/null; then
-        echo "dprint sandbox: bubblewrap cannot start here. If this already runs inside another sandbox that forbids nested user namespaces, set DPRINT_NO_SANDBOX=1 to run dprint without its own sandbox." >&2
+        echo "dprint sandbox: bubblewrap cannot start here. If this already runs inside another sandbox that forbids nested user namespaces, set SANDBOX_DELEGATED=1 to let that sandbox confine dprint instead." >&2
       fi
       exit "$rc"
     '';
