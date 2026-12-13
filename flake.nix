@@ -7,6 +7,10 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    tool-sandbox = {
+      url = "github:systemfsoftware/tool-sandbox";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -14,6 +18,7 @@
       self,
       nixpkgs,
       rust-overlay,
+      tool-sandbox,
     }:
     let
       lib = nixpkgs.lib;
@@ -86,13 +91,20 @@
             mainProgram = "dprint";
           };
         };
+
+      sandboxFor =
+        pkgs:
+        import ./nix/sandbox.nix {
+          inherit pkgs;
+          delegationGate = tool-sandbox.lib.delegationGate pkgs;
+        };
     in
     {
       packages = forEachSystem (
         pkgs:
         let
           unwrapped = mkDprint pkgs;
-          sandbox = import ./nix/sandbox.nix { inherit pkgs; };
+          sandbox = sandboxFor pkgs;
           sandboxed =
             if pkgs.stdenv.hostPlatform.isLinux then
               sandbox.mkSandbox {
@@ -113,7 +125,7 @@
         system:
         let
           pkgs = packagesFor system;
-          sandbox = import ./nix/sandbox.nix { inherit pkgs; };
+          sandbox = sandboxFor pkgs;
           raw = pkgs.writeShellScriptBin "sandbox-probe" (builtins.readFile ./nix/sandbox-probe.sh);
         in
         {
@@ -123,6 +135,8 @@
             binary = "${raw}/bin/sandbox-probe";
           };
           conformance-plugin = jsonPlugin pkgs;
+          # The outer sandbox the conformance script runs the wrapper under to prove the stand-down and the fail-closed run.
+          seccomp-deny-ns = tool-sandbox.lib.seccompDenyNs pkgs;
         }
       );
 

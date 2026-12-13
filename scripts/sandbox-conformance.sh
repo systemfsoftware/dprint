@@ -10,6 +10,7 @@ unwrapped="$(out "packages.${system}.dprint-unwrapped")/bin/dprint"
 probe_raw="$(out "checks.${system}.sandbox-probe-raw")/bin/sandbox-probe"
 probe_boxed="$(out "checks.${system}.sandbox-probe")/bin/sandbox-probe"
 plugin="$(out "checks.${system}.conformance-plugin")"
+deny_ns="$(out "checks.${system}.seccomp-deny-ns")/bin/seccomp-deny-ns"
 
 work="$(mktemp -d)"
 cache="$(mktemp -d)"
@@ -61,15 +62,22 @@ expect_line "$control" USR_READ_OK
 expect_line "$control" "HOME=${HOME}"
 rm -f .sandbox-probe-write "$cache/.sandbox-probe-write" "${TMPDIR:-/tmp}/.sandbox-probe-write"
 
-# DPRINT_NO_SANDBOX opts out only at exactly 1: the probe then sees what the unwrapped one sees.
-optout="$(DPRINT_NO_SANDBOX=1 SANDBOX_PROBE_SECRET=leak "$probe_boxed" "$canary" "$port")"
-expect_line "$optout" CANARY_READ_OK
-expect_line "$optout" 'SECRET=[leak]'
+# tool-sandbox's two-key stand-down. Under an outer filter that denies the namespace calls, SANDBOX_DELEGATED=1 (exactly
+# 1) runs the probe unwrapped, and every other value fails closed. Without that filter the signal is refused with 126
+# and the probe never runs.
+standdown="$(SANDBOX_DELEGATED=1 SANDBOX_PROBE_SECRET=leak "$deny_ns" "$probe_boxed" "$canary" "$port")"
+expect_line "$standdown" CANARY_READ_OK
+expect_line "$standdown" 'SECRET=[leak]'
 for value in "" 0 true yes; do
-  still="$(DPRINT_NO_SANDBOX="$value" SANDBOX_PROBE_SECRET=leak "$probe_boxed" "$canary" "$port")"
-  expect_line "$still" CANARY_READ_DENIED
-  expect_line "$still" 'SECRET=[]'
+  if SANDBOX_DELEGATED="$value" "$deny_ns" "$probe_boxed" "$canary" "$port" >/dev/null 2>&1; then
+    fail "SANDBOX_DELEGATED='$value' under a filter that denies nesting ran the probe instead of failing closed"
+  fi
 done
+rc=0
+refused="$(SANDBOX_DELEGATED=1 "$probe_boxed" "$canary" "$port" 2>&1)" || rc=$?
+[ "$rc" -eq 126 ] || fail "SANDBOX_DELEGATED=1 where nesting works exited $rc, not 126"
+grep -q 'refusing to stand down sandbox' <<<"$refused" || fail "the refusal did not say why: $refused"
+! grep -q CANARY_READ <<<"$refused" || fail "the probe ran although the signal was refused"
 rm -f .sandbox-probe-write "$cache/.sandbox-probe-write" "${TMPDIR:-/tmp}/.sandbox-probe-write"
 
 boxed="$(SANDBOX_PROBE_SECRET=leak "$probe_boxed" "$canary" "$port")"
