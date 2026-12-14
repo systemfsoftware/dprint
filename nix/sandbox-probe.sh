@@ -67,3 +67,9 @@ fi
 
 printf 'HOME=%s\n' "${HOME-}"
 printf 'PATH=%s\n' "${PATH-}"
+
+echo ENV_BEGIN
+while IFS= read -r kv; do
+  printf 'ENV %s\n' "$kv"
+done < <(printenv | sort)
+echo ENV_END
