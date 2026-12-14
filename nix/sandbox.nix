@@ -154,7 +154,11 @@ in
             echo "dprint sandbox: refusing to run: '$standdown_home' cannot be resolved inside the cache directory" >&2
             exit 1
           }
-          if [ "$standdown_home_real" != "$cache/.sandbox-home" ] || [ -L "$standdown_home" ] || [ ! -d "$standdown_home" ]; then
+          cache_real=$(cd "$cache" && pwd -P) || {
+            echo "dprint sandbox: refusing to run: '$cache' cannot be resolved as the cache directory" >&2
+            exit 1
+          }
+          if [ "$standdown_home_real" != "$cache_real/.sandbox-home" ] || [ -L "$standdown_home" ] || [ ! -d "$standdown_home" ]; then
             echo "dprint sandbox: refusing to run: '$standdown_home' is not a plain directory inside the cache directory" >&2
             exit 1
           fi
